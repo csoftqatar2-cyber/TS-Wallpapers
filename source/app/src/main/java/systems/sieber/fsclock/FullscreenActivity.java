@@ -67,6 +67,9 @@ public class FullscreenActivity extends AppCompatActivity {
     private View mControlsView;
     private FloatingActionButton mFabSettings;
     private View mUpdateBadge;
+    /** 212 only: the phone-upload QR button beside the gear, and the card it opens. */
+    private FloatingActionButton mFabUploadQr;
+    private PhoneUploadPopup mUploadPopup;
 
     private final Runnable mHidePart2Runnable = new Runnable() {
         @SuppressLint("InlinedApi")
@@ -107,6 +110,12 @@ public class FullscreenActivity extends AppCompatActivity {
         @Override
         public void run() {
             if(mControlsView == null) return;
+            // The QR card is open: its button is how it closes, so the gear row stays.
+            // Checked again a linger later, so the row still fades once the card is closed.
+            if(mUploadPopup != null && mUploadPopup.isOpen()) {
+                mHideHandler.postDelayed(this, CONTROLS_LINGER);
+                return;
+            }
             mControlsView.animate().alpha(0f).setDuration(CONTROLS_FADE)
                     .withEndAction(new Runnable() {
                         @Override
@@ -213,6 +222,23 @@ public class FullscreenActivity extends AppCompatActivity {
         mUpdateBadge = findViewById(R.id.viewUpdateBadge);
         mContentView = findViewById(R.id.fsClockViewFullscreen);
         mContentView.mActivity = this;
+        mFabUploadQr = findViewById(R.id.fabUploadQr);
+        mUploadPopup = new PhoneUploadPopup(this, new PhoneUploadPopup.Listener() {
+            @Override
+            public void onUploaded(String lastSavedPath, int count) {
+                // Same ending as the Settings QR: straight into the framing editor.
+                openFitEditorAfterUpload(lastSavedPath);
+            }
+        });
+        mFabUploadQr.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                mUploadPopup.toggle();
+                // Keep the row up while the card is open; restart the linger once it closes.
+                showControls();
+            }
+        });
+        PhoneUploadPopup.pressFeedback(mFabUploadQr);
 
         // register actions
         mFabSettings.setOnClickListener(new View.OnClickListener() {
@@ -346,6 +372,8 @@ public class FullscreenActivity extends AppCompatActivity {
             if(OperatingMode.isCar212(mSharedPref)) {
                 mlp.bottomMargin = car212BottomClearance(windowInsets, insets.bottom);
             }
+            // The QR card centres itself in the room above the bar, not behind it.
+            if(mUploadPopup != null) mUploadPopup.setBottomClearance(mlp.bottomMargin);
             v.setLayoutParams(mlp);
             // Return CONSUMED if you don't want the window insets to keep passing down to descendant views.
             return WindowInsetsCompat.CONSUMED;
@@ -424,6 +452,9 @@ public class FullscreenActivity extends AppCompatActivity {
         // stop the clock
         mContentView.pause();
 
+        // Leaving the screen closes the QR card and its server, as leaving Settings does.
+        if(mUploadPopup != null) mUploadPopup.closeNow();
+
         // unregister receiver
         unregisterReceiver(this.mBatInfoReceiver);
     }
@@ -449,6 +480,7 @@ public class FullscreenActivity extends AppCompatActivity {
         // The mode may have changed in Settings (into or out of 212): re-run the insets
         // listener so the gear's bottom clearance follows it.
         if(mControlsView != null) ViewCompat.requestApplyInsets(mControlsView);
+        updateUploadQrButton();
 
         // show TV keys info
         if(uiModeManager.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) {
@@ -562,7 +594,77 @@ public class FullscreenActivity extends AppCompatActivity {
         mHideHandler.postDelayed(mHideRunnable, delayMillis);
     }
 
+    /**
+     * The QR button sits beside the gear in every mode that reaches this screen (Others, FSE,
+     * GWM, Jetour, 212), on an activated car only. The hand-off modes (Leopard, Denza, ICAR 03T,
+     * Haval, Lynk &amp; Co) are routed to LeopardPickerActivity, which has its own phone pane, and
+     * never see this gear; the check below is only a guard. Re-checked on every resume: the mode
+     * and the activation can change in Settings.
+     */
+    private void updateUploadQrButton() {
+        if(mFabUploadQr == null) return;
+        // The clock view's own repo: no second playlist scan on every resume.
+        WallpaperRepo repo = mContentView != null ? mContentView.mWallpaperRepo : null;
+        boolean want = !OperatingMode.isHandoff(mSharedPref) && repo != null && repo.isActive();
+        mFabUploadQr.setVisibility(want ? View.VISIBLE : View.GONE);
+        if(!want && mUploadPopup != null) mUploadPopup.closeNow();
+    }
+
+    /** The picture the fit editor was opened on after a phone upload from the QR card. */
+    private String mUploadedEditUrl;
+
+    private final ActivityResultLauncher<Intent> fitEditorLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            new ActivityResultCallback<ActivityResult>() {
+                @Override
+                public void onActivityResult(ActivityResult result) {
+                    // Done or back, the file is on the car: put the slideshow on it, the way
+                    // Settings' revealWallpaper does, so the person who sent it sees it now.
+                    String url = mUploadedEditUrl;
+                    mUploadedEditUrl = null;
+                    if(url == null) return;
+                    WallpaperRepo repo = new WallpaperRepo(FullscreenActivity.this);
+                    repo.load();
+                    repo.jumpTo(url);   // saves the position the clock screen restores
+                    mContentView.loadSettings();
+                }
+            });
+
+    private void openFitEditorAfterUpload(String path) {
+        if(path == null || isFinishing() || isDestroyed()) return;
+        int w, h;
+        if(mSharedPref.getBoolean(PREF_FSE_SCREEN, false)) {
+            w = FSE_SCREEN_WIDTH; h = FSE_SCREEN_HEIGHT;
+        } else {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            w = dm.widthPixels; h = dm.heightPixels;
+            if(w < h) { int t = w; w = h; h = t; }   // the clock screen is always landscape
+        }
+        mUploadedEditUrl = path;
+        try {
+            fitEditorLauncher.launch(FitEditorActivity.intent(this, path, w, h));
+        } catch(Exception e) {
+            // No editor for some reason: still show the picture that arrived.
+            mUploadedEditUrl = null;
+            WallpaperRepo repo = new WallpaperRepo(this);
+            repo.load();
+            repo.jumpTo(path);
+            mContentView.loadSettings();
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if(mUploadPopup != null && mUploadPopup.isOpen()) {
+            mUploadPopup.close();
+            showControls();
+            return;
+        }
+        super.onBackPressed();
+    }
+
     public void openSettings(View v) {
+        if(mUploadPopup != null) mUploadPopup.closeNow();
         Intent i = new Intent(this, SettingsActivity.class);
         settingsActivityResultLauncher.launch(i);
     }
